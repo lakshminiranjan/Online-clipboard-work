@@ -7,13 +7,17 @@ import {
   msRemaining,
   isExpired,
   formatCountdown,
-  encryptText,
-  decryptPayload,
+  generateCode,
+  normalizeCode,
+  isValidCode,
+  peerIdForCode,
+  ReceiverLock,
+  encryptTextWithCode,
+  decryptPayloadWithCode,
   chunkBytes,
   joinChunks,
   buildShareLink,
   parseShareLink,
-  shortCode,
 } from "./clip";
 
 describe("2M character limit", () => {
@@ -21,8 +25,7 @@ describe("2M character limit", () => {
     expect(validateText("a".repeat(MAX_CHARS)).ok).toBe(true);
   });
   it("rejects 2,000,001 characters", () => {
-    const r = validateText("a".repeat(MAX_CHARS + 1));
-    expect(r.ok).toBe(false);
+    expect(validateText("a".repeat(MAX_CHARS + 1)).ok).toBe(false);
   });
   it("rejects empty text", () => {
     expect(validateText("").ok).toBe(false);
@@ -46,33 +49,79 @@ describe("5 minute expiry", () => {
   });
 });
 
-describe("AES-GCM crypto round-trip", () => {
-  it("encrypts and decrypts unicode text", async () => {
+describe("6-digit code", () => {
+  it("always generates exactly 6 digits", () => {
+    for (let i = 0; i < 200; i++) expect(generateCode()).toMatch(/^\d{6}$/);
+  });
+  it("validates and normalizes codes", () => {
+    expect(isValidCode("123456")).toBe(true);
+    expect(isValidCode("012345")).toBe(true);
+    expect(isValidCode("123 456")).toBe(true);
+    expect(isValidCode("12345")).toBe(false);
+    expect(isValidCode("1234567")).toBe(false);
+    expect(isValidCode("abcdef")).toBe(false);
+    expect(normalizeCode("123-456")).toBe("123456");
+  });
+  it("peer id is deterministic from the code", () => {
+    expect(peerIdForCode("123456")).toBe(peerIdForCode("123 456"));
+    expect(peerIdForCode("123456")).not.toBe(peerIdForCode("123457"));
+  });
+});
+
+describe("first-receiver lock", () => {
+  it("accepts only the first receiver", () => {
+    const lock = new ReceiverLock();
+    const a = {};
+    const b = {};
+    expect(lock.tryAcquire(a)).toBe(true);
+    expect(lock.tryAcquire(b)).toBe(false);
+    expect(lock.locked).toBe(true);
+  });
+  it("release by the holder frees the lock; others cannot release", () => {
+    const lock = new ReceiverLock();
+    const a = {};
+    const b = {};
+    lock.tryAcquire(a);
+    lock.release(b);
+    expect(lock.locked).toBe(true);
+    lock.release(a);
+    expect(lock.tryAcquire(b)).toBe(true);
+  });
+});
+
+describe("code-derived AES-GCM crypto", () => {
+  it("encrypts and decrypts unicode text with the same code + salt", async () => {
     const text = "Hello 🌍 — రహస్యం secret\nline 2";
-    const { keyB64, payload } = await encryptText(text);
-    expect(keyB64).not.toContain("+");
-    expect(keyB64).not.toContain("/");
-    expect(await decryptPayload(keyB64, payload)).toBe(text);
+    const { saltB64, payload } = await encryptTextWithCode(text, "482913");
+    expect(await decryptPayloadWithCode("482913", saltB64, payload)).toBe(text);
+  });
+  it("wrong code fails to decrypt", async () => {
+    const { saltB64, payload } = await encryptTextWithCode("hello", "111111");
+    await expect(decryptPayloadWithCode("222222", saltB64, payload)).rejects.toThrow();
+  });
+  it("same code with a different salt fails (salt is per-clip)", async () => {
+    const a = await encryptTextWithCode("hello", "111111");
+    const b = await encryptTextWithCode("hello", "111111");
+    expect(a.saltB64).not.toBe(b.saltB64);
+    await expect(decryptPayloadWithCode("111111", b.saltB64, a.payload)).rejects.toThrow();
   });
   it("ciphertext does not contain the plaintext", async () => {
-    const { payload } = await encryptText("TOPSECRETPLAINTEXT");
+    const { payload } = await encryptTextWithCode("TOPSECRETPLAINTEXT", "123456");
     expect(new TextDecoder().decode(payload)).not.toContain("TOPSECRETPLAINTEXT");
   });
-  it("wrong key fails to decrypt", async () => {
-    const a = await encryptText("hello");
-    const b = await encryptText("other");
-    await expect(decryptPayload(b.keyB64, a.payload)).rejects.toThrow();
-  });
   it("tampered ciphertext fails (GCM auth)", async () => {
-    const { keyB64, payload } = await encryptText("hello world");
+    const { saltB64, payload } = await encryptTextWithCode("hello world", "123456");
     const tampered = new Uint8Array(payload);
     tampered[tampered.length - 1] ^= 0xff;
-    await expect(decryptPayload(keyB64, tampered)).rejects.toThrow();
+    await expect(decryptPayloadWithCode("123456", saltB64, tampered)).rejects.toThrow();
+  });
+  it("rejects non-6-digit codes", async () => {
+    await expect(encryptTextWithCode("hi", "12345")).rejects.toThrow(/6 digits/);
   });
   it("handles a large 2M character payload", async () => {
     const text = "x".repeat(MAX_CHARS);
-    const { keyB64, payload } = await encryptText(text);
-    const out = await decryptPayload(keyB64, payload);
+    const { saltB64, payload } = await encryptTextWithCode(text, "999999");
+    const out = await decryptPayloadWithCode("999999", saltB64, payload);
     expect(out.length).toBe(MAX_CHARS);
   });
 });
@@ -95,19 +144,14 @@ describe("chunking", () => {
   });
 });
 
-describe("share link", () => {
-  it("round-trips peer id, key and timestamp via the fragment", async () => {
-    const { keyB64 } = await encryptText("hi");
-    const link = buildShareLink("https://example.com", "peer-abc-123", keyB64, 1700000000000);
-    expect(link).toContain("/#");
-    const parsed = parseShareLink(new URL(link).hash);
-    expect(parsed).toEqual({ peerId: "peer-abc-123", keyB64, createdAt: 1700000000000 });
+describe("optional share link", () => {
+  it("carries only the code in the fragment and round-trips", () => {
+    const link = buildShareLink("https://example.com", "123456");
+    expect(link).toBe("https://example.com/#c=123456");
+    expect(parseShareLink(new URL(link).hash)).toEqual({ code: "123456" });
   });
-  it("rejects incomplete links", () => {
-    expect("error" in parseShareLink("#p=only-peer")).toBe(true);
+  it("rejects links without a valid code", () => {
+    expect("error" in parseShareLink("#c=123")).toBe(true);
     expect("error" in parseShareLink("")).toBe(true);
-  });
-  it("short code is 6 uppercase alphanumerics", () => {
-    expect(shortCode("ab-cd-ef-gh")).toBe("ABCDEF");
   });
 });

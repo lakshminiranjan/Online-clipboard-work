@@ -1,18 +1,27 @@
 /**
- * Core logic for Online Clipboard.
+ * Core logic for Online Clipboard (code-first).
  *
  * Privacy model:
- * - Plaintext never leaves the sender's browser unencrypted.
- * - AES-GCM 256-bit key is generated in the browser and placed ONLY in the
- *   share link's URL fragment (#k=...). Fragments are never sent to servers.
- * - Encrypted bytes travel peer-to-peer over a WebRTC data channel
- *   (PeerJS public broker is used for connection signaling only).
+ * - Sender gets a 6-digit code. The code is the password: the AES-GCM
+ *   256-bit key is derived from it with PBKDF2 (SHA-256, 600k iterations,
+ *   random 16-byte salt sent in the peer meta message).
+ * - Plaintext never leaves the sender's browser unencrypted. Encrypted
+ *   bytes travel peer-to-peer over WebRTC (PeerJS broker = signaling only;
+ *   a TURN relay may forward the encrypted bytes when NAT blocks a direct
+ *   path — it cannot read them).
  * - Nothing is stored in any backend, database, localStorage or cookies.
+ * - Honest limit: a 6-digit code has 1,000,000 possibilities. PBKDF2 makes
+ *   guessing slow, the clip lives only 5 minutes, and only the FIRST
+ *   receiver is accepted — but anyone who gets the code in time can
+ *   receive the clip once. Share it only with your receiver.
  */
 
 export const MAX_CHARS = 2_000_000;
 export const EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
 export const CHUNK_BYTES = 16 * 1024; // 16 KB per data-channel message
+export const PBKDF2_ITERATIONS = 600_000;
+export const CODE_LENGTH = 6;
+const PEER_ID_PREFIX = "online-clipboard-";
 
 /** Validate text length against the 2,000,000 character limit. */
 export function validateText(text: string): { ok: true } | { ok: false; error: string } {
@@ -43,7 +52,56 @@ export function formatCountdown(ms: number): string {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
-// ---------- base64url helpers (URL-fragment safe) ----------
+// ---------- 6-digit code ----------
+
+/** Cryptographically random 6-digit code, "000000"–"999999" (leading zeros kept). */
+export function generateCode(): string {
+  // Rejection sampling to avoid modulo bias.
+  const limit = Math.floor(0x1_0000_0000 / 1_000_000) * 1_000_000;
+  const buf = new Uint32Array(1);
+  let n: number;
+  do {
+    crypto.getRandomValues(buf);
+    n = buf[0];
+  } while (n >= limit);
+  return String(n % 1_000_000).padStart(CODE_LENGTH, "0");
+}
+
+/** Strip spaces/dashes a user may type or paste around the code. */
+export function normalizeCode(input: string): string {
+  return input.replace(/[\s-]/g, "");
+}
+
+export function isValidCode(input: string): boolean {
+  return /^\d{6}$/.test(normalizeCode(input));
+}
+
+/** Deterministic PeerJS id for a code, so the receiver can find the sender. */
+export function peerIdForCode(code: string): string {
+  return PEER_ID_PREFIX + normalizeCode(code);
+}
+
+/**
+ * First-receiver lock: only the first connection is accepted; later ones
+ * are refused. If the first connection dies before it ever opens, the lock
+ * can be released so a genuine retry is not locked out.
+ */
+export class ReceiverLock {
+  private holder: object | null = null;
+  tryAcquire(token: object): boolean {
+    if (this.holder !== null) return false;
+    this.holder = token;
+    return true;
+  }
+  release(token: object): void {
+    if (this.holder === token) this.holder = null;
+  }
+  get locked(): boolean {
+    return this.holder !== null;
+  }
+}
+
+// ---------- base64url helpers ----------
 
 export function bytesToBase64Url(bytes: Uint8Array): string {
   let bin = "";
@@ -63,20 +121,36 @@ export function base64UrlToBytes(s: string): Uint8Array {
   return out;
 }
 
-// ---------- AES-GCM encryption (Web Crypto) ----------
+// ---------- code-derived AES-GCM encryption (Web Crypto) ----------
+
+async function deriveKey(code: string, salt: Uint8Array): Promise<CryptoKey> {
+  const material = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(normalizeCode(code)),
+    "PBKDF2",
+    false,
+    ["deriveKey"],
+  );
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: salt as BufferSource, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
+    material,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
 
 export interface EncryptedClip {
-  /** base64url raw AES key — goes in the link fragment only */
-  keyB64: string;
+  /** base64url PBKDF2 salt — sent to the receiver in the meta message */
+  saltB64: string;
   /** IV (12 bytes) + ciphertext, as one byte array */
   payload: Uint8Array;
 }
 
-export async function encryptText(text: string): Promise<EncryptedClip> {
-  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, [
-    "encrypt",
-    "decrypt",
-  ]);
+export async function encryptTextWithCode(text: string, code: string): Promise<EncryptedClip> {
+  if (!isValidCode(code)) throw new Error("Code must be 6 digits.");
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await deriveKey(code, salt);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const plaintext = new TextEncoder().encode(text);
   const cipher = new Uint8Array(
@@ -85,16 +159,17 @@ export async function encryptText(text: string): Promise<EncryptedClip> {
   const payload = new Uint8Array(iv.length + cipher.length);
   payload.set(iv, 0);
   payload.set(cipher, iv.length);
-  const rawKey = new Uint8Array(await crypto.subtle.exportKey("raw", key));
-  return { keyB64: bytesToBase64Url(rawKey), payload };
+  return { saltB64: bytesToBase64Url(salt), payload };
 }
 
-export async function decryptPayload(keyB64: string, payload: Uint8Array): Promise<string> {
-  const rawKey = base64UrlToBytes(keyB64);
-  if (rawKey.length !== 32) throw new Error("Invalid key in link.");
-  const key = await crypto.subtle.importKey("raw", rawKey as BufferSource, "AES-GCM", false, [
-    "decrypt",
-  ]);
+export async function decryptPayloadWithCode(
+  code: string,
+  saltB64: string,
+  payload: Uint8Array,
+): Promise<string> {
+  if (!isValidCode(code)) throw new Error("Code must be 6 digits.");
+  const salt = base64UrlToBytes(saltB64);
+  const key = await deriveKey(code, salt);
   const iv = payload.subarray(0, 12);
   const cipher = payload.subarray(12);
   const plain = await crypto.subtle.decrypt(
@@ -129,32 +204,18 @@ export function joinChunks(chunks: Uint8Array[], totalBytes: number): Uint8Array
   return out;
 }
 
-// ---------- share link ----------
+// ---------- optional share link (secondary; code entry is primary) ----------
 
-/** Build the share link. Key + expiry live in the fragment — never sent to a server. */
-export function buildShareLink(origin: string, peerId: string, keyB64: string, createdAt: number): string {
-  const params = new URLSearchParams({ k: keyB64, t: String(createdAt) });
-  return `${origin}/#${params.toString()}&p=${encodeURIComponent(peerId)}`;
+/** Convenience link carrying only the code in the fragment. */
+export function buildShareLink(origin: string, code: string): string {
+  return `${origin}/#c=${normalizeCode(code)}`;
 }
 
-export interface ParsedShareLink {
-  peerId: string;
-  keyB64: string;
-  createdAt: number;
-}
-
-export function parseShareLink(hash: string): ParsedShareLink | { error: string } {
+export function parseShareLink(hash: string): { code: string } | { error: string } {
   const params = new URLSearchParams(hash.replace(/^#/, ""));
-  const peerId = params.get("p");
-  const keyB64 = params.get("k");
-  const t = Number(params.get("t"));
-  if (!peerId || !keyB64 || !Number.isFinite(t) || t <= 0) {
-    return { error: "This link is incomplete or damaged. Ask the sender for a fresh link." };
+  const code = params.get("c") ?? "";
+  if (!isValidCode(code)) {
+    return { error: "This link has no valid 6-digit code. Enter the code manually instead." };
   }
-  return { peerId, keyB64, createdAt: t };
-}
-
-/** Short human code derived from the peer id, for verbal confirmation. */
-export function shortCode(peerId: string): string {
-  return peerId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6).toUpperCase();
+  return { code: normalizeCode(code) };
 }
