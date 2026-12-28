@@ -236,7 +236,7 @@ export default function Home() {
         <p className="mt-2 text-sm text-[var(--muted)] sm:text-base">
           Send up to <strong className="text-[var(--text)]">2,000,000 characters</strong> with a{" "}
           <strong className="text-[var(--text)]">6-digit code</strong>. Encrypted in your browser,
-          held only in server memory, auto-deletes in{" "}
+          held only as encrypted bytes in Redis, auto-deletes in{" "}
           <strong className="text-[var(--text)]">5 minutes</strong>.
         </p>
       </header>
@@ -379,7 +379,7 @@ export default function Home() {
               </div>
 
               <p className="mt-3 text-sm text-[var(--muted)]">
-                The encrypted clip is held in server memory for up to 5 minutes — you can close
+                The encrypted clip is held in Redis for up to 5 minutes — you can close
                 this tab. The code is the password: anyone with it can receive the clip{" "}
                 <strong className="text-[var(--text)]">once</strong> (first receiver locks it), so
                 share it only with your receiver.
@@ -409,7 +409,7 @@ export default function Home() {
                   : "Clip deleted completely."}
               </p>
               <p className="mt-1 text-sm text-[var(--muted)]">
-                The code no longer works and the encrypted clip is gone from server memory.
+                The code no longer works and the encrypted clip is gone from Redis.
               </p>
               <button
                 type="button"
@@ -568,9 +568,10 @@ export default function Home() {
           </li>
           <li>
             Only the <strong className="text-[var(--text)]">encrypted bytes</strong> are uploaded,
-            and they are held <strong className="text-[var(--text)]">only in server RAM</strong>{" "}
-            for a maximum of 5 minutes — never written to a database or disk. The server sees the
-            code (as the lookup id), the salt, and the encrypted size; it cannot read your text.
+            and they are held in <strong className="text-[var(--text)]">Redis (Upstash)</strong>{" "}
+            for a maximum of 5 minutes, with an automatic expiry that deletes them. The server
+            and Redis see the code (as the lookup id), the salt, and the encrypted size — never
+            your text or the key, so they cannot read your clip.
           </li>
           <li>
             The clip <strong className="text-[var(--text)]">auto-deletes after 5 minutes</strong>,
@@ -587,7 +588,7 @@ export default function Home() {
       </section>
 
       <footer className="mt-6 text-center text-xs text-[var(--muted)]">
-        No accounts. No tracking. Encrypted bytes in server RAM for max 5 minutes, then gone.
+        No accounts. No tracking. Encrypted bytes in Redis for max 5 minutes, then gone.
       </footer>
     </main>
   );

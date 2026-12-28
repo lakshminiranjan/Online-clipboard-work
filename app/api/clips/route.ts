@@ -9,7 +9,7 @@ export async function POST(req: Request) {
   try {
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") return json({ error: "Invalid JSON body." }, 400);
-    const meta = getStore().create(body);
+    const meta = await getStore().create(body);
     return json(meta, 201);
   } catch (e) {
     return fail(e);

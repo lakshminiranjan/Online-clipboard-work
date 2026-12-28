@@ -11,7 +11,7 @@ export async function POST(req: Request, { params }: Ctx) {
   try {
     const body = await req.json().catch(() => ({}));
     const token = typeof body?.claimToken === "string" ? body.claimToken : null;
-    return json(getStore().claim((await params).code, token));
+    return json(await getStore().claim((await params).code, token));
   } catch (e) {
     return fail(e);
   }

@@ -2,7 +2,7 @@
 
 Send up to **2,000,000 characters** of text with a **6-digit code**.
 Text is **encrypted in your browser**; only encrypted bytes are held in
-**server RAM for a maximum of 5 minutes**, then **auto-deleted**.
+**Redis (Upstash) for a maximum of 5 minutes**, then **auto-deleted**.
 
 Live: https://online-clipboard-work.vercel.app
 
@@ -15,10 +15,13 @@ Live: https://online-clipboard-work.vercel.app
    encrypts the text. The code is the password — the key itself is never
    transmitted.
 3. The **ciphertext only** is uploaded in 256 KB chunks to API routes
-   (`app/api/clips/...`) that hold it in **server RAM only** — no database,
-   no disk, no Blob/KV. If the code collides with a live clip, the server
-   returns 409 and the sender automatically regenerates a code and
-   re-encrypts.
+   (`app/api/clips/...`) that hold it in **Redis (Upstash)** under
+   `clip:<code>:*` keys, every key with a TTL aligned to the clip's
+   5-minute expiry. If the code collides with a live clip, the server
+   returns 409 (atomic `SET NX`) and the sender automatically regenerates
+   a code and re-encrypts. Redis is shared across serverless instances —
+   per-instance RAM was tried first and failed real two-tab tests on
+   Vercel, because upload and download landed on different instances.
 4. Receiver opens the site, taps **Enter code**, types the 6 digits, and
    clicks **Receive text**. The server marks the clip claimed by the first
    receiver (claim token kept in that tab's sessionStorage for retries);
@@ -33,15 +36,16 @@ Live: https://online-clipboard-work.vercel.app
 ## Privacy model
 
 - Plaintext and the code-derived key never leave the browsers.
-- The server sees the **code** (it is the lookup id), the **salt**, and the
-  **ciphertext size** — never plaintext or the key. It cannot read clips.
-- Ciphertext lives only in a `globalThis` in-memory Map. Nothing is
-  written to a database, disk, or object storage; no localStorage/cookies
-  hold clip content (only the receiver's claim token in sessionStorage).
-- **Serverless RAM caveat:** this is single-instance best effort. If the
-  Vercel instance recycles or a request lands on a different instance, the
-  clip is gone early and the receiver gets a plain not-found — fail-safe
-  for privacy, at the cost of a possible early disappearance.
+- The server and Redis see the **code** (it is the lookup id), the
+  **salt**, and the **ciphertext size** — never plaintext or the key.
+  They cannot read clips.
+- Ciphertext lives in Redis (Upstash) with a hard 5-minute TTL on every
+  key (`clip:<code>:meta`, `:chunk:<i>`, `:claim`, `:uploaded`,
+  `:fetched`); expiry deletes it automatically and **Delete now** removes
+  all keys instantly. No localStorage/cookies hold clip content (only the
+  receiver's claim token in sessionStorage).
+- Without `REDIS_URL` (local dev/tests) the app falls back to an
+  in-memory store with the same contract.
 - A 6-digit code has 1,000,000 possibilities. PBKDF2 (600k rounds) makes
   guessing slow, the clip lives 5 minutes, and only the first receiver can
   claim it — but **anyone with the code in time can receive the clip
@@ -52,7 +56,9 @@ Live: https://online-clipboard-work.vercel.app
 
 - **Next.js 15 + TypeScript + Tailwind CSS 4** (client UI + API routes)
 - **Web Crypto API** (PBKDF2 + AES-GCM 256, in-browser)
-- **In-RAM store** (`lib/store.ts`, unit-tested with an injected clock)
+- **Redis store** (`lib/store.ts`, `redis` client via `REDIS_URL`; shared
+  async contract with an in-memory fallback, both unit-tested — Redis
+  against a fake client with NX/PX semantics and an injected clock)
 - **Vitest** unit tests (crypto, code, chunking, store create/collision/
   round-trip/expiry/delete/claim/size caps)
 
@@ -76,14 +82,15 @@ npm run build   # production build
 ## Deploy
 
 GitHub repo: `lakshminiranjan/Online-clipboard-work`. Vercel imports it
-(framework preset: Next.js, no env vars needed); pushes to `main` deploy
-automatically to https://online-clipboard-work.vercel.app. No environment
-variables or secrets are required — see `.env.example`.
+(framework preset: Next.js); pushes to `main` deploy automatically to
+https://online-clipboard-work.vercel.app. Production/preview need
+`REDIS_URL`, provided by the Upstash Redis integration connected to the
+Vercel project — see `.env.example` (names only).
 
 ## Limitations
 
-- Serverless RAM is per-instance: instance recycling deletes clips early
-  (receiver sees not-found; sender creates a new code).
+- Clips depend on Redis availability; if Redis is unreachable the API
+  returns a server error and no clip is created.
 - 2,000,000 characters ≈ 2–6 MB encrypted depending on characters;
   upload/download speed depends on both connections. Progress bars show
   status on both sides.

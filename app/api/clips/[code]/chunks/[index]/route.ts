@@ -11,7 +11,7 @@ export async function PUT(req: Request, { params }: Ctx) {
   try {
     const { code, index } = await params;
     const data = new Uint8Array(await req.arrayBuffer());
-    return json(getStore().putChunk(code, Number(index), data));
+    return json(await getStore().putChunk(code, Number(index), data));
   } catch (e) {
     return fail(e);
   }
@@ -21,7 +21,7 @@ export async function PUT(req: Request, { params }: Ctx) {
 export async function GET(req: Request, { params }: Ctx) {
   try {
     const { code, index } = await params;
-    const chunk = getStore().getChunk(code, Number(index), req.headers.get("x-claim-token"));
+    const chunk = await getStore().getChunk(code, Number(index), req.headers.get("x-claim-token"));
     return new Response(chunk as BodyInit, {
       headers: { ...NO_STORE, "Content-Type": "application/octet-stream" },
     });

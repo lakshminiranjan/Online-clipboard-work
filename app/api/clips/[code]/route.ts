@@ -9,7 +9,7 @@ type Ctx = { params: Promise<{ code: string }> };
 /** Clip metadata (salt, sizes, expiry, claimed/downloaded). Does not claim. */
 export async function GET(_req: Request, { params }: Ctx) {
   try {
-    return json(getStore().meta((await params).code));
+    return json(await getStore().meta((await params).code));
   } catch (e) {
     return fail(e);
   }
@@ -18,7 +18,7 @@ export async function GET(_req: Request, { params }: Ctx) {
 /** Delete the clip completely, right now. */
 export async function DELETE(_req: Request, { params }: Ctx) {
   try {
-    const deleted = getStore().delete((await params).code);
+    const deleted = await getStore().delete((await params).code);
     return json({ deleted });
   } catch (e) {
     return fail(e);

@@ -6,9 +6,9 @@
  *   256-bit key is derived from it in the browser with PBKDF2 (SHA-256,
  *   600k iterations, random 16-byte salt). The key is never transmitted.
  * - Only CIPHERTEXT is uploaded, in 256 KB chunks, to API routes that hold
- *   it in server RAM only (no database, no disk) for at most 5 minutes.
- *   The server sees the code (lookup id), the salt, and ciphertext size —
- *   never plaintext or the key.
+ *   it in Redis (Upstash) with a 5-minute TTL, then it auto-deletes.
+ *   The server/Redis see the code (lookup id), the salt, and ciphertext
+ *   size — never plaintext or the key.
  * - Honest limit: a 6-digit code has 1,000,000 possibilities. PBKDF2 makes
  *   guessing slow, the clip lives only 5 minutes, and only the FIRST
  *   receiver can claim it — but anyone who gets the code in time can
