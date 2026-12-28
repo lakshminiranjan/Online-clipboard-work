@@ -10,8 +10,6 @@ import {
   generateCode,
   normalizeCode,
   isValidCode,
-  peerIdForCode,
-  ReceiverLock,
   encryptTextWithCode,
   decryptPayloadWithCode,
   chunkBytes,
@@ -62,31 +60,6 @@ describe("6-digit code", () => {
     expect(isValidCode("abcdef")).toBe(false);
     expect(normalizeCode("123-456")).toBe("123456");
   });
-  it("peer id is deterministic from the code", () => {
-    expect(peerIdForCode("123456")).toBe(peerIdForCode("123 456"));
-    expect(peerIdForCode("123456")).not.toBe(peerIdForCode("123457"));
-  });
-});
-
-describe("first-receiver lock", () => {
-  it("accepts only the first receiver", () => {
-    const lock = new ReceiverLock();
-    const a = {};
-    const b = {};
-    expect(lock.tryAcquire(a)).toBe(true);
-    expect(lock.tryAcquire(b)).toBe(false);
-    expect(lock.locked).toBe(true);
-  });
-  it("release by the holder frees the lock; others cannot release", () => {
-    const lock = new ReceiverLock();
-    const a = {};
-    const b = {};
-    lock.tryAcquire(a);
-    lock.release(b);
-    expect(lock.locked).toBe(true);
-    lock.release(a);
-    expect(lock.tryAcquire(b)).toBe(true);
-  });
 });
 
 describe("code-derived AES-GCM crypto", () => {
@@ -127,7 +100,7 @@ describe("code-derived AES-GCM crypto", () => {
 });
 
 describe("chunking", () => {
-  it("splits into 16KB chunks and rejoins exactly", () => {
+  it("splits into relay chunks and rejoins exactly", () => {
     const data = new Uint8Array(CHUNK_BYTES * 3 + 123);
     for (let i = 0; i < data.length; i++) data[i] = i % 251;
     const chunks = chunkBytes(data);

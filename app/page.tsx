@@ -5,6 +5,7 @@ import {
   MAX_CHARS,
   EXPIRY_MS,
   validateText,
+  generateCode,
   encryptTextWithCode,
   decryptPayloadWithCode,
   buildShareLink,
@@ -12,21 +13,29 @@ import {
   normalizeCode,
   isValidCode,
   formatCountdown,
-  msRemaining,
 } from "@/lib/clip";
-import { startSender, receivePayload, type SenderHandle } from "@/lib/peer";
+import {
+  RelayError,
+  createClip,
+  uploadPayload,
+  fetchMeta,
+  deleteClip,
+  downloadPayload,
+  forgetClaim,
+} from "@/lib/relay";
 
 type Mode = "send" | "receive";
 type SendState =
   | "idle"
   | "encrypting"
+  | "uploading"
   | "waiting"
-  | "sending"
+  | "claimed"
   | "delivered"
   | "expired"
   | "deleted"
   | "error";
-type RecvState = "idle" | "connecting" | "receiving" | "decrypting" | "done" | "error";
+type RecvState = "idle" | "downloading" | "decrypting" | "done" | "error";
 
 export default function Home() {
   const [mode, setMode] = useState<Mode>("send");
@@ -37,32 +46,22 @@ export default function Home() {
   const [sendState, setSendState] = useState<SendState>("idle");
   const [code, setCode] = useState("");
   const [shareLink, setShareLink] = useState("");
-  const [createdAt, setCreatedAt] = useState(0);
+  const [expiresAt, setExpiresAt] = useState(0);
   const [remaining, setRemaining] = useState(EXPIRY_MS);
   const [sendProgress, setSendProgress] = useState(0);
   const [sendError, setSendError] = useState("");
   const [codeCopied, setCodeCopied] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
-  const senderRef = useRef<SenderHandle | null>(null);
+  const codeRef = useRef("");
 
   // ---- receiver ----
   const [recvCode, setRecvCode] = useState("");
   const [recvState, setRecvState] = useState<RecvState>("idle");
-  const [recvStatus, setRecvStatus] = useState("");
   const [recvProgress, setRecvProgress] = useState(0);
   const [recvError, setRecvError] = useState("");
   const [receivedText, setReceivedText] = useState("");
   const [textCopied, setTextCopied] = useState(false);
-
-  const wipeSender = useCallback((next: SendState) => {
-    senderRef.current?.destroy(); // also zero-fills the encrypted payload
-    senderRef.current = null;
-    if (textareaRef.current) textareaRef.current.value = "";
-    setCharCount(0);
-    setCode("");
-    setShareLink("");
-    setSendState(next);
-  }, []);
+  const [deletedEverywhere, setDeletedEverywhere] = useState(false);
 
   const receive = useCallback(async (rawCode: string) => {
     const c = normalizeCode(rawCode);
@@ -73,16 +72,12 @@ export default function Home() {
     }
     setRecvError("");
     setRecvProgress(0);
-    setRecvState("connecting");
-    setRecvStatus("Finding sender…");
+    setDeletedEverywhere(false);
+    setRecvState("downloading");
     try {
-      const { payload, saltB64 } = await receivePayload(c, {
-        onStatus: setRecvStatus,
-        onProgress: (got, total) => {
-          setRecvState("receiving");
-          setRecvProgress(total > 0 ? Math.round((got / total) * 100) : 0);
-        },
-      });
+      const { payload, saltB64 } = await downloadPayload(c, (got, total) =>
+        setRecvProgress(total > 0 ? Math.round((got / total) * 100) : 0),
+      );
       setRecvState("decrypting");
       try {
         const text = await decryptPayloadWithCode(c, saltB64, payload);
@@ -92,12 +87,18 @@ export default function Home() {
       } catch {
         setRecvState("error");
         setRecvError(
-          "Received the clip but could not decrypt it — the code does not match. Check the code and try again.",
+          "Downloaded the clip but could not decrypt it — the code does not match. Check the code and try again.",
         );
       }
     } catch (e) {
       setRecvState("error");
-      setRecvError(e instanceof Error ? e.message : "Could not receive. Try again.");
+      if (e instanceof RelayError && e.status === 404)
+        setRecvError("No clip with that code. It may have expired (5 minutes), been deleted, or the code is wrong.");
+      else if (e instanceof RelayError && e.status === 410)
+        setRecvError("This clip was already received by someone else. Ask the sender for a new code.");
+      else if (e instanceof RelayError && e.status === 409)
+        setRecvError("The sender is still uploading. Wait a few seconds and retry.");
+      else setRecvError(e instanceof Error ? e.message : "Could not receive. Try again.");
     }
   }, []);
 
@@ -113,25 +114,44 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Countdown + auto-expire for the sender.
+  const active = ["waiting", "claimed", "delivered"].includes(sendState);
+
+  // Countdown + status polling while the clip is live.
   useEffect(() => {
-    if (!createdAt || !["waiting", "sending", "delivered"].includes(sendState)) return;
+    if (!active || !expiresAt) return;
     const tick = () => {
-      const left = msRemaining(createdAt);
+      const left = Math.max(0, expiresAt - Date.now());
       setRemaining(left);
-      if (left <= 0) wipeSender("expired");
+      if (left <= 0) {
+        codeRef.current = "";
+        setCode("");
+        setShareLink("");
+        setSendState("expired");
+      }
     };
     tick();
     const id = setInterval(tick, 250);
-    return () => clearInterval(id);
-  }, [createdAt, sendState, wipeSender]);
-
-  // Wipe on tab close / navigation away.
-  useEffect(() => {
-    const onUnload = () => senderRef.current?.destroy();
-    window.addEventListener("beforeunload", onUnload);
-    return () => window.removeEventListener("beforeunload", onUnload);
-  }, []);
+    const poll = setInterval(async () => {
+      if (!codeRef.current) return;
+      try {
+        const meta = await fetchMeta(codeRef.current);
+        if (meta.downloaded) setSendState("delivered");
+        else if (meta.claimed) setSendState("claimed");
+      } catch (e) {
+        if (e instanceof RelayError && e.status === 404 && Date.now() < expiresAt) {
+          // Deleted elsewhere, or server instance recycled (clip gone early).
+          codeRef.current = "";
+          setCode("");
+          setShareLink("");
+          setSendState("expired");
+        }
+      }
+    }, 2000);
+    return () => {
+      clearInterval(id);
+      clearInterval(poll);
+    };
+  }, [active, expiresAt]);
 
   async function createCode() {
     const text = textareaRef.current?.value ?? "";
@@ -142,32 +162,57 @@ export default function Home() {
       return;
     }
     setSendError("");
-    setSendState("encrypting");
+    setSendProgress(0);
     try {
-      // Encryption key is derived from the code; if the code collides on
-      // the broker, startSender regenerates a code and re-encrypts.
-      const handle = await startSender(
-        (c) => encryptTextWithCode(text, c),
-        {
-          onReceiverConnected: () => setSendState("sending"),
-          onProgress: (sent, total) =>
-            setSendProgress(total > 0 ? Math.round((sent / total) * 100) : 0),
-          onDelivered: () => setSendState("delivered"),
-          onError: (m) => setSendError(m),
-        },
-      );
-      senderRef.current = handle;
-      setCreatedAt(Date.now());
-      setRemaining(EXPIRY_MS);
-      setCode(handle.code);
-      setShareLink(buildShareLink(window.location.origin, handle.code));
-      setSendState("waiting");
-      if (textareaRef.current) textareaRef.current.value = "";
-      setCharCount(0);
+      // Encrypt in-browser; upload ciphertext only. On code collision
+      // (409) regenerate the code and re-encrypt.
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const c = generateCode();
+        setSendState("encrypting");
+        const { saltB64, payload } = await encryptTextWithCode(text, c);
+        let meta;
+        try {
+          meta = await createClip(c, saltB64, payload.length);
+        } catch (e) {
+          payload.fill(0);
+          if (e instanceof RelayError && e.status === 409) continue;
+          throw e;
+        }
+        setSendState("uploading");
+        await uploadPayload(c, payload, (sent, total) =>
+          setSendProgress(total > 0 ? Math.round((sent / total) * 100) : 0),
+        );
+        payload.fill(0);
+        codeRef.current = c;
+        setCode(c);
+        setShareLink(buildShareLink(window.location.origin, c));
+        setExpiresAt(meta.expiresAt);
+        setRemaining(Math.max(0, meta.expiresAt - Date.now()));
+        setSendState("waiting");
+        if (textareaRef.current) textareaRef.current.value = "";
+        setCharCount(0);
+        return;
+      }
+      throw new Error("Could not find a free code. Try again.");
     } catch (e) {
       setSendState("error");
       setSendError(e instanceof Error ? e.message : "Could not create a code. Try again.");
     }
+  }
+
+  async function deleteNow() {
+    const c = codeRef.current;
+    codeRef.current = "";
+    try {
+      if (c) await deleteClip(c);
+    } catch {
+      /* already gone — same result */
+    }
+    if (textareaRef.current) textareaRef.current.value = "";
+    setCharCount(0);
+    setCode("");
+    setShareLink("");
+    setSendState("deleted");
   }
 
   async function copyText(value: string, setFlag: (b: boolean) => void) {
@@ -181,8 +226,8 @@ export default function Home() {
   }
 
   const overLimit = charCount > MAX_CHARS;
-  const active = ["waiting", "sending", "delivered"].includes(sendState);
-  const recvBusy = ["connecting", "receiving", "decrypting"].includes(recvState);
+  const sendBusy = ["encrypting", "uploading"].includes(sendState);
+  const recvBusy = ["downloading", "decrypting"].includes(recvState);
 
   return (
     <main className="mx-auto w-full max-w-2xl px-4 py-6 sm:py-10">
@@ -190,8 +235,8 @@ export default function Home() {
         <h1 className="text-3xl font-bold sm:text-4xl">📋 Online Clipboard</h1>
         <p className="mt-2 text-sm text-[var(--muted)] sm:text-base">
           Send up to <strong className="text-[var(--text)]">2,000,000 characters</strong> with a{" "}
-          <strong className="text-[var(--text)]">6-digit code</strong>. End-to-end encrypted,
-          nothing stored on a server, auto-deletes in{" "}
+          <strong className="text-[var(--text)]">6-digit code</strong>. Encrypted in your browser,
+          held only in server memory, auto-deletes in{" "}
           <strong className="text-[var(--text)]">5 minutes</strong>.
         </p>
       </header>
@@ -257,13 +302,25 @@ export default function Home() {
                   {sendError}
                 </p>
               )}
+              {sendState === "uploading" && (
+                <div className="mt-3 h-3 overflow-hidden rounded-full bg-[var(--border)]">
+                  <div
+                    className="h-full bg-[var(--accent)] transition-all"
+                    style={{ width: `${sendProgress}%` }}
+                  />
+                </div>
+              )}
               <button
                 type="button"
-                disabled={sendState === "encrypting" || charCount === 0 || overLimit}
+                disabled={sendBusy || charCount === 0 || overLimit}
                 onClick={createCode}
                 className="mt-4 w-full rounded-xl bg-[var(--accent)] px-4 py-3 text-lg font-semibold text-black disabled:opacity-40"
               >
-                {sendState === "encrypting" ? "Encrypting…" : "🔒 Get my 6-digit code"}
+                {sendState === "encrypting"
+                  ? "🔒 Encrypting in your browser…"
+                  : sendState === "uploading"
+                    ? `📤 Uploading encrypted clip… ${sendProgress}%`
+                    : "🔒 Get my 6-digit code"}
               </button>
             </>
           )}
@@ -271,9 +328,9 @@ export default function Home() {
           {active && (
             <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
               <div className="flex items-center justify-between">
-                <p className="font-semibold">
+                <p className="font-semibold" aria-live="polite">
                   {sendState === "waiting" && "⏳ Waiting for receiver…"}
-                  {sendState === "sending" && `📤 Sending… ${sendProgress}%`}
+                  {sendState === "claimed" && "📥 Receiver is downloading…"}
                   {sendState === "delivered" && "✅ Delivered to receiver"}
                 </p>
                 <p
@@ -303,20 +360,6 @@ export default function Home() {
                 {codeCopied ? "Code copied ✓" : "📋 Copy code"}
               </button>
 
-              {sendState === "sending" && (
-                <div className="mt-3 h-3 overflow-hidden rounded-full bg-[var(--border)]">
-                  <div
-                    className="h-full bg-[var(--accent)] transition-all"
-                    style={{ width: `${sendProgress}%` }}
-                  />
-                </div>
-              )}
-              {sendError && (
-                <p role="alert" className="mt-3 rounded-lg bg-red-950 p-3 text-sm text-red-200">
-                  {sendError}
-                </p>
-              )}
-
               <div className="mt-4 flex items-center gap-2 text-sm">
                 <span className="shrink-0 text-[var(--muted)]">Or send a link:</span>
                 <input
@@ -336,23 +379,23 @@ export default function Home() {
               </div>
 
               <p className="mt-3 text-sm text-[var(--muted)]">
-                ⚠️ <strong className="text-[var(--text)]">Keep this tab open</strong> until the
-                receiver gets it — your text lives only in this tab, never on a server. The code
-                is the password: anyone with it can receive the clip{" "}
-                <strong className="text-[var(--text)]">once</strong> (first receiver locks it)
-                within 5 minutes, so share it only with your receiver.
+                The encrypted clip is held in server memory for up to 5 minutes — you can close
+                this tab. The code is the password: anyone with it can receive the clip{" "}
+                <strong className="text-[var(--text)]">once</strong> (first receiver locks it), so
+                share it only with your receiver.
               </p>
 
               <button
                 type="button"
-                onClick={() => wipeSender("deleted")}
+                onClick={() => void deleteNow()}
                 className="mt-4 w-full rounded-xl bg-[var(--danger)] px-4 py-3 font-semibold text-white"
               >
                 🗑 Delete now — destroy this clip completely
               </button>
               <p className="mt-2 text-xs text-[var(--muted)]">
-                Deleting destroys the clip here and kills the code. Honest limit: if the receiver
-                already received a copy on their device, that copy cannot be recalled.
+                Deleting wipes the encrypted clip from the server and kills the code. Honest
+                limit: if the receiver already received a copy on their device, that copy cannot
+                be recalled.
               </p>
             </div>
           )}
@@ -366,7 +409,7 @@ export default function Home() {
                   : "Clip deleted completely."}
               </p>
               <p className="mt-1 text-sm text-[var(--muted)]">
-                The code no longer works and nothing was ever stored on a server.
+                The code no longer works and the encrypted clip is gone from server memory.
               </p>
               <button
                 type="button"
@@ -418,11 +461,9 @@ export default function Home() {
                   <p className="font-semibold" aria-live="polite">
                     {recvState === "decrypting"
                       ? "🔓 Decrypting in your browser…"
-                      : recvState === "receiving"
-                        ? `📥 Receiving encrypted clip… ${recvProgress}%`
-                        : `🔗 ${recvStatus || "Connecting…"}`}
+                      : `📥 Downloading encrypted clip… ${recvProgress}%`}
                   </p>
-                  {recvState === "receiving" && (
+                  {recvState === "downloading" && (
                     <div className="mx-auto mt-3 h-3 max-w-sm overflow-hidden rounded-full bg-[var(--border)]">
                       <div
                         className="h-full bg-[var(--accent)] transition-all"
@@ -430,10 +471,6 @@ export default function Home() {
                       />
                     </div>
                   )}
-                  <p className="mt-2 text-sm text-[var(--muted)]">
-                    The sender must keep their tab open. If a direct connection is blocked, an
-                    encrypted relay path is used automatically.
-                  </p>
                 </div>
               )}
 
@@ -467,27 +504,48 @@ export default function Home() {
                 aria-label="Received text"
                 className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-base"
               />
-              <div className="mt-3 flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => copyText(receivedText, setTextCopied)}
-                  className="flex-1 rounded-xl bg-[var(--accent)] px-4 py-3 font-semibold text-black"
-                >
-                  {textCopied ? "Copied ✓" : "📋 Copy text"}
-                </button>
+              <button
+                type="button"
+                onClick={() => copyText(receivedText, setTextCopied)}
+                className="mt-3 w-full rounded-xl bg-[var(--accent)] px-4 py-3 font-semibold text-black"
+              >
+                {textCopied ? "Copied ✓" : "📋 Copy text"}
+              </button>
+              <div className="mt-2 flex gap-2">
                 <button
                   type="button"
                   onClick={() => {
+                    forgetClaim(normalizeCode(recvCode));
                     setReceivedText("");
                     setRecvCode("");
                     setRecvState("idle");
                     window.history.replaceState(null, "", window.location.pathname);
                   }}
-                  className="flex-1 rounded-xl bg-[var(--danger)] px-4 py-3 font-semibold text-white"
+                  className="flex-1 rounded-xl border border-[var(--border)] px-4 py-3 font-semibold"
                 >
                   🗑 Delete from this device
                 </button>
+                <button
+                  type="button"
+                  disabled={deletedEverywhere}
+                  onClick={async () => {
+                    try {
+                      await deleteClip(normalizeCode(recvCode));
+                    } catch {
+                      /* already gone */
+                    }
+                    forgetClaim(normalizeCode(recvCode));
+                    setDeletedEverywhere(true);
+                  }}
+                  className="flex-1 rounded-xl bg-[var(--danger)] px-4 py-3 font-semibold text-white disabled:opacity-40"
+                >
+                  {deletedEverywhere ? "Deleted everywhere ✓" : "🗑 Delete everywhere"}
+                </button>
               </div>
+              <p className="mt-2 text-xs text-[var(--muted)]">
+                “Delete everywhere” also wipes the encrypted clip from the server so the code stops
+                working. It cannot recall copies already made.
+              </p>
             </div>
           )}
         </section>
@@ -502,19 +560,21 @@ export default function Home() {
         </h2>
         <ul className="list-disc space-y-1 pl-5">
           <li>
-            Your text is <strong className="text-[var(--text)]">never uploaded to a server</strong>.
-            There is no database and no backend storage at all.
+            Your text is <strong className="text-[var(--text)]">encrypted in your browser</strong>{" "}
+            before anything is uploaded. The{" "}
+            <strong className="text-[var(--text)]">6-digit code is the password</strong>: the
+            AES-GCM 256-bit key is derived from it in the browser (PBKDF2, 600,000 rounds) and is{" "}
+            <strong className="text-[var(--text)]">never sent to the server</strong>.
           </li>
           <li>
-            The <strong className="text-[var(--text)]">6-digit code is the password</strong>: the
-            AES-GCM 256-bit encryption key is derived from it in your browser (PBKDF2, 600,000
-            rounds) and never transmitted.
+            Only the <strong className="text-[var(--text)]">encrypted bytes</strong> are uploaded,
+            and they are held <strong className="text-[var(--text)]">only in server RAM</strong>{" "}
+            for a maximum of 5 minutes — never written to a database or disk. The server sees the
+            code (as the lookup id), the salt, and the encrypted size; it cannot read your text.
           </li>
           <li>
-            Encrypted bytes travel <strong className="text-[var(--text)]">browser-to-browser</strong>{" "}
-            (WebRTC). If NAT/firewalls block a direct path, a public relay forwards the{" "}
-            <strong className="text-[var(--text)]">encrypted bytes only</strong> — it cannot read
-            them. A PeerJS broker only introduces the two browsers.
+            The clip <strong className="text-[var(--text)]">auto-deletes after 5 minutes</strong>,
+            or instantly with Delete now. After that the code is dead.
           </li>
           <li>
             Honest limit: a 6-digit code has 1,000,000 possibilities. Slow key derivation, the
@@ -522,15 +582,12 @@ export default function Home() {
             (only one receive, then the code is dead to others) protect it — but anyone you give
             the code to can receive the clip once. Share it only with your receiver.
           </li>
-          <li>
-            The clip <strong className="text-[var(--text)]">auto-deletes in 5 minutes</strong>, or
-            instantly with Delete now. After that the code is dead.
-          </li>
+          <li>A copy already received on another device cannot be recalled.</li>
         </ul>
       </section>
 
       <footer className="mt-6 text-center text-xs text-[var(--muted)]">
-        No accounts. No tracking. No storage. Keep the sender tab open until delivery.
+        No accounts. No tracking. Encrypted bytes in server RAM for max 5 minutes, then gone.
       </footer>
     </main>
   );

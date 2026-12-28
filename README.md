@@ -1,8 +1,8 @@
 # Online Clipboard
 
-Send up to **2,000,000 characters** of text with a **6-digit code**,
-**end-to-end encryption**, **zero backend storage**, and **automatic
-deletion after 5 minutes**.
+Send up to **2,000,000 characters** of text with a **6-digit code**.
+Text is **encrypted in your browser**; only encrypted bytes are held in
+**server RAM for a maximum of 5 minutes**, then **auto-deleted**.
 
 Live: https://online-clipboard-work.vercel.app
 
@@ -14,61 +14,55 @@ Live: https://online-clipboard-work.vercel.app
    (PBKDF2-HMAC-SHA-256, 600,000 iterations, random 16-byte salt) and
    encrypts the text. The code is the password — the key itself is never
    transmitted.
-3. Receiver opens the site, taps **Enter code**, types the 6 digits, and
-   clicks **Receive text**. The peer id is derived deterministically from
-   the code, so the receiver finds the sender from the code alone. (An
-   optional share link carrying the code in its `#` fragment is also
-   offered as a convenience.)
-4. The two browsers connect **peer-to-peer** via WebRTC (PeerJS public
-   broker = signaling/introduction only). Encrypted bytes stream in
-   16 KB chunks with progress on both sides; the salt travels in the meta
-   message; decryption happens in the receiver's browser. One tap copies.
-5. Only the **first receiver** is accepted — later connections are refused,
-   so the code can be used once. If the code collides with another live
-   clip on the broker, the sender automatically regenerates a fresh code
-   and re-encrypts.
-6. The clip **self-destructs 5 minutes after creation** (countdown shown),
-   or instantly via **Delete now**. After that the code is dead.
-
-### Reachability (NAT / TURN)
-
-Direct WebRTC fails behind some NATs/firewalls ("Could not reach the
-sender"). ICE is therefore configured with Google STUN **plus a free
-public TURN relay** (OpenRelay: `turn:openrelay.metered.ca:80` and
-`:443`, including TCP). When a direct path is blocked, the relay forwards
-the traffic — but only the already AES-GCM-encrypted bytes; it cannot read
-them. Receiver errors distinguish wrong/expired code, timeout, and
-connection failure, with a retry button and live connecting status.
-
-### The trade-offs (by design, stated in the UI)
-
-- Because nothing is stored on a server, **the sender's tab must stay
-  open** until the receiver gets the clip.
-- A 6-digit code has 1,000,000 possibilities. PBKDF2 (600k rounds) makes
-  guessing slow, the clip lives 5 minutes, and only the first receiver is
-  accepted — but **anyone with the code in time can receive the clip
-  once**. Share it only with your receiver.
-- A copy already received on another device cannot be recalled.
+3. The **ciphertext only** is uploaded in 256 KB chunks to API routes
+   (`app/api/clips/...`) that hold it in **server RAM only** — no database,
+   no disk, no Blob/KV. If the code collides with a live clip, the server
+   returns 409 and the sender automatically regenerates a code and
+   re-encrypts.
+4. Receiver opens the site, taps **Enter code**, types the 6 digits, and
+   clicks **Receive text**. The server marks the clip claimed by the first
+   receiver (claim token kept in that tab's sessionStorage for retries);
+   later receivers get an "already received" error. Chunks download with
+   progress and decryption happens in the receiver's browser. One tap
+   copies; **Delete everywhere** wipes the server copy too.
+5. The clip **self-destructs exactly 5 minutes after creation** (countdown
+   shown, lazy expiry on every access), or instantly via **Delete now**.
+   After that the code returns 404. The sender can close their tab after
+   upload and sees claimed/downloaded status while it stays open.
 
 ## Privacy model
 
-- No database, no API routes storing content, no localStorage/cookies.
-- Plaintext exists only in the two browsers' memory.
-- Key derived from the code in each browser; never transmitted. The
-  PeerJS broker sees peer ids (containing the code) and connection
-  metadata, never content. The TURN relay, when used, sees encrypted
-  bytes and metadata only.
-- WebRTC data channel is itself DTLS-encrypted; AES-GCM adds an
-  application layer keyed from the code.
+- Plaintext and the code-derived key never leave the browsers.
+- The server sees the **code** (it is the lookup id), the **salt**, and the
+  **ciphertext size** — never plaintext or the key. It cannot read clips.
+- Ciphertext lives only in a `globalThis` in-memory Map. Nothing is
+  written to a database, disk, or object storage; no localStorage/cookies
+  hold clip content (only the receiver's claim token in sessionStorage).
+- **Serverless RAM caveat:** this is single-instance best effort. If the
+  Vercel instance recycles or a request lands on a different instance, the
+  clip is gone early and the receiver gets a plain not-found — fail-safe
+  for privacy, at the cost of a possible early disappearance.
+- A 6-digit code has 1,000,000 possibilities. PBKDF2 (600k rounds) makes
+  guessing slow, the clip lives 5 minutes, and only the first receiver can
+  claim it — but **anyone with the code in time can receive the clip
+  once**. Share it only with your receiver.
+- A copy already received on another device cannot be recalled.
 
 ## Tech stack
 
-- **Next.js 15 + TypeScript + Tailwind CSS 4** (static/client-only pages)
-- **PeerJS** (WebRTC data channel, public broker for signaling,
-  STUN + OpenRelay TURN for ICE)
-- **Web Crypto API** (PBKDF2 + AES-GCM 256)
-- **Vitest** unit tests (code generation, key derivation round-trip,
-  wrong-code failure, first-receiver lock, chunking, 2M limit, expiry)
+- **Next.js 15 + TypeScript + Tailwind CSS 4** (client UI + API routes)
+- **Web Crypto API** (PBKDF2 + AES-GCM 256, in-browser)
+- **In-RAM store** (`lib/store.ts`, unit-tested with an injected clock)
+- **Vitest** unit tests (crypto, code, chunking, store create/collision/
+  round-trip/expiry/delete/claim/size caps)
+
+API: `POST /api/clips` (create, 409 on collision) ·
+`PUT|GET /api/clips/:code/chunks/:index` (ciphertext chunk; GET needs
+`x-claim-token`) · `GET /api/clips/:code` (meta) ·
+`POST /api/clips/:code/claim` (first-receiver claim) ·
+`DELETE /api/clips/:code` (wipe now). Chunk size 256 KB stays under
+Vercel function body limits; total ciphertext is capped consistent with
+the 2M-character limit.
 
 ## Run locally
 
@@ -88,8 +82,8 @@ variables or secrets are required — see `.env.example`.
 
 ## Limitations
 
-- Sender tab must stay open until delivery (zero-storage trade-off).
-- The free OpenRelay TURN is a public best-effort service; very strict
-  networks may still block WebRTC entirely.
-- 2,000,000 characters ≈ 2 MB+ encrypted; transfer speed depends on both
-  connections (relay path is slower). Progress bars show status.
+- Serverless RAM is per-instance: instance recycling deletes clips early
+  (receiver sees not-found; sender creates a new code).
+- 2,000,000 characters ≈ 2–6 MB encrypted depending on characters;
+  upload/download speed depends on both connections. Progress bars show
+  status on both sides.

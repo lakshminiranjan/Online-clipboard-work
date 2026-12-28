@@ -1,27 +1,27 @@
 /**
- * Core logic for Online Clipboard (code-first).
+ * Core logic for Online Clipboard (code-first, encrypted relay).
  *
  * Privacy model:
  * - Sender gets a 6-digit code. The code is the password: the AES-GCM
- *   256-bit key is derived from it with PBKDF2 (SHA-256, 600k iterations,
- *   random 16-byte salt sent in the peer meta message).
- * - Plaintext never leaves the sender's browser unencrypted. Encrypted
- *   bytes travel peer-to-peer over WebRTC (PeerJS broker = signaling only;
- *   a TURN relay may forward the encrypted bytes when NAT blocks a direct
- *   path — it cannot read them).
- * - Nothing is stored in any backend, database, localStorage or cookies.
+ *   256-bit key is derived from it in the browser with PBKDF2 (SHA-256,
+ *   600k iterations, random 16-byte salt). The key is never transmitted.
+ * - Only CIPHERTEXT is uploaded, in 256 KB chunks, to API routes that hold
+ *   it in server RAM only (no database, no disk) for at most 5 minutes.
+ *   The server sees the code (lookup id), the salt, and ciphertext size —
+ *   never plaintext or the key.
  * - Honest limit: a 6-digit code has 1,000,000 possibilities. PBKDF2 makes
  *   guessing slow, the clip lives only 5 minutes, and only the FIRST
- *   receiver is accepted — but anyone who gets the code in time can
+ *   receiver can claim it — but anyone who gets the code in time can
  *   receive the clip once. Share it only with your receiver.
  */
 
 export const MAX_CHARS = 2_000_000;
 export const EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
-export const CHUNK_BYTES = 16 * 1024; // 16 KB per data-channel message
+export const CHUNK_BYTES = 256 * 1024; // 256 KB ciphertext chunks (under Vercel body limits)
+/** Max ciphertext bytes: 2M chars worst-case 3 UTF-8 bytes/char + IV + GCM tag. */
+export const MAX_PAYLOAD_BYTES = MAX_CHARS * 3 + 12 + 16;
 export const PBKDF2_ITERATIONS = 600_000;
 export const CODE_LENGTH = 6;
-const PEER_ID_PREFIX = "online-clipboard-";
 
 /** Validate text length against the 2,000,000 character limit. */
 export function validateText(text: string): { ok: true } | { ok: false; error: string } {
@@ -76,30 +76,7 @@ export function isValidCode(input: string): boolean {
   return /^\d{6}$/.test(normalizeCode(input));
 }
 
-/** Deterministic PeerJS id for a code, so the receiver can find the sender. */
-export function peerIdForCode(code: string): string {
-  return PEER_ID_PREFIX + normalizeCode(code);
-}
 
-/**
- * First-receiver lock: only the first connection is accepted; later ones
- * are refused. If the first connection dies before it ever opens, the lock
- * can be released so a genuine retry is not locked out.
- */
-export class ReceiverLock {
-  private holder: object | null = null;
-  tryAcquire(token: object): boolean {
-    if (this.holder !== null) return false;
-    this.holder = token;
-    return true;
-  }
-  release(token: object): void {
-    if (this.holder === token) this.holder = null;
-  }
-  get locked(): boolean {
-    return this.holder !== null;
-  }
-}
 
 // ---------- base64url helpers ----------
 
@@ -141,7 +118,7 @@ async function deriveKey(code: string, salt: Uint8Array): Promise<CryptoKey> {
 }
 
 export interface EncryptedClip {
-  /** base64url PBKDF2 salt — sent to the receiver in the meta message */
+  /** base64url PBKDF2 salt — stored with the ciphertext so the receiver can derive the key */
   saltB64: string;
   /** IV (12 bytes) + ciphertext, as one byte array */
   payload: Uint8Array;
@@ -180,7 +157,7 @@ export async function decryptPayloadWithCode(
   return new TextDecoder().decode(plain);
 }
 
-// ---------- chunking for the WebRTC data channel ----------
+// ---------- chunking for relay upload/download ----------
 
 export function chunkBytes(data: Uint8Array, size: number = CHUNK_BYTES): Uint8Array[] {
   if (size <= 0) throw new Error("Chunk size must be positive.");
