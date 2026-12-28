@@ -218,7 +218,9 @@ export function receivePayload(
   timeoutMs = 60_000,
 ): Promise<ReceivedClip> {
   return new Promise((resolve, reject) => {
-    const peer = new Peer(PEER_OPTIONS);
+    // PeerJS constructor is Peer(id?, options?) — passing options as the
+    // first argument makes it an (invalid) id and the peer never opens.
+    const peer = new Peer(undefined as unknown as string, PEER_OPTIONS);
     const chunks: Uint8Array[] = [];
     let totalBytes = -1;
     let saltB64 = "";
