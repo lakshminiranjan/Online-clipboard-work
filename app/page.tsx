@@ -275,9 +275,9 @@ export default function Home() {
               <textarea
                 id="clip-input"
                 ref={textareaRef}
-                rows={10}
+                rows={18}
                 placeholder="Paste or type here… (up to 2,000,000 characters)"
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-base outline-none focus:border-[var(--accent)]"
+                className="h-[55dvh] min-h-[320px] w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 text-base leading-relaxed outline-none focus:border-[var(--accent)]"
                 onChange={(e) => setCharCount(e.target.value.length)}
               />
               <div className="mt-2 flex items-center justify-between text-sm">
@@ -499,10 +499,10 @@ export default function Home() {
               </p>
               <textarea
                 readOnly
-                rows={12}
+                rows={18}
                 value={receivedText}
                 aria-label="Received text"
-                className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-base"
+                className="h-[55dvh] min-h-[320px] w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 text-base leading-relaxed"
               />
               <button
                 type="button"
